@@ -31,7 +31,7 @@ export const db = config.firestoreDatabaseId && config.firestoreDatabaseId !== "
 export function subscribeToStore<T>(
   key: string,
   defaultData: T[],
-  callback: (data: T[]) => void
+  callback: (data: T[], fromCloud?: boolean) => void
 ): () => void {
   const docRef = doc(db, "corrotech_store", key);
 
@@ -41,13 +41,13 @@ export function subscribeToStore<T>(
     try {
       const parsed = JSON.parse(cached);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        callback(parsed);
+        callback(parsed, false);
       }
     } catch (e) {
       console.warn(`Local storage parse failed for ${key}`, e);
     }
   } else {
-    callback(defaultData);
+    callback(defaultData, false);
   }
 
   // 2. Real-time Cloud Sync Listener
@@ -58,7 +58,7 @@ export function subscribeToStore<T>(
         const data = snapshot.data();
         if (data && Array.isArray(data.items)) {
           localStorage.setItem(key, JSON.stringify(data.items));
-          callback(data.items);
+          callback(data.items, true);
         }
       } else {
         // First initialization in Cloud Firestore
@@ -66,10 +66,10 @@ export function subscribeToStore<T>(
           const initData = cached ? JSON.parse(cached) : defaultData;
           await setDoc(docRef, { items: initData, updatedAt: Date.now() });
           localStorage.setItem(key, JSON.stringify(initData));
-          callback(initData);
+          callback(initData, true);
         } catch (err) {
           console.warn(`Failed to seed Firestore key ${key}`, err);
-          callback(defaultData);
+          callback(defaultData, false);
         }
       }
     },
@@ -79,7 +79,7 @@ export function subscribeToStore<T>(
       const local = localStorage.getItem(key);
       if (local) {
         try {
-          callback(JSON.parse(local));
+          callback(JSON.parse(local), false);
         } catch (e) {}
       }
     }

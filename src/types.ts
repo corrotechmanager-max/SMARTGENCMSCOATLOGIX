@@ -141,7 +141,7 @@ export interface Asset {
 export interface InventoryItem {
   id: string;
   name: string;
-  store: "Paint" | "Equipment";
+  store: "Paint" | "WarehousePaint" | "OrderedPaint" | "Equipment";
   category: string;
   sku: string;
   quantity: number;
@@ -157,6 +157,7 @@ export interface IssuedPaintRecord {
   itemId: string;
   itemName: string;
   sku: string;
+  store?: "Paint" | "WarehousePaint" | "OrderedPaint";
   quantity: number;
   unit: string;
   jobId: string;

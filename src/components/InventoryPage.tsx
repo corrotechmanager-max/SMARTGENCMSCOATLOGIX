@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, FormEvent } from "react";
+import { useState, useEffect, useMemo, useRef, FormEvent } from "react";
 import {
   Paintbrush,
   Wrench,
@@ -21,12 +21,17 @@ import {
   Calendar,
   ArrowUpRight,
   Download,
-  Printer
+  Printer,
+  FileText,
+  Warehouse,
+  RefreshCw,
+  ShoppingCart
 } from "lucide-react";
 import { InventoryItem, IssuedPaintRecord, Job } from "../types";
 import html2canvas from "html2canvas";
 import { jsPDF } from "jspdf";
 import { subscribeToStore, saveToStore } from "../lib/firebase";
+import PaintDataReportModal from "./PaintDataReportModal";
 
 // Helper utilities to parse and convert CSS OKLCH and OKLAB color formats to standard RGB/RGBA.
 // This is critical to prevent html2canvas's CSS parser from crashing on modern CSS color functions.
@@ -282,7 +287,15 @@ const DEFAULT_ISSUED_PAINT: IssuedPaintRecord[] = [
 
 export default function InventoryPage() {
   const [items, setItems] = useState<InventoryItem[]>([]);
-  const [activeStore, setActiveStore] = useState<"Paint" | "Equipment">("Paint");
+  const [activeStore, setActiveStore] = useState<"Paint" | "WarehousePaint" | "OrderedPaint" | "Equipment">("Paint");
+  const isPaintStore = activeStore === "Paint" || activeStore === "WarehousePaint" || activeStore === "OrderedPaint";
+  const hideLocationColumn = activeStore === "WarehousePaint" || activeStore === "OrderedPaint";
+  const activeStoreLabel =
+    activeStore === "WarehousePaint"
+      ? "Warehouse Paint Stock"
+      : activeStore === "OrderedPaint"
+      ? "Ordered Paint Stock"
+      : `${activeStore} Store`;
   const [searchQuery, setSearchQuery] = useState("");
   const [stockFilter, setStockFilter] = useState<"All" | "Low" | "Out">("All");
   const [sortBy, setSortBy] = useState<"Name" | "Qty" | "Category">("Name");
@@ -315,6 +328,7 @@ export default function InventoryPage() {
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [returnConfirmId, setReturnConfirmId] = useState<string | null>(null);
   const [deleteIssuedConfirmId, setDeleteIssuedConfirmId] = useState<string | null>(null);
+  const [isPaintReportOpen, setIsPaintReportOpen] = useState(false);
 
   // Form Fields
   const [itemName, setItemName] = useState("");
@@ -327,10 +341,69 @@ export default function InventoryPage() {
   const [supplier, setSupplier] = useState("");
   const [notes, setNotes] = useState("");
 
+  const hasAutoSeededWarehouseRef = useRef(false);
+  const hasAutoSeededOrderedRef = useRef(false);
+
   // Load items & issued records from local storage
   // Live Firebase cloud sync for inventory, issued paint, and jobs
   useEffect(() => {
-    const unsubItems = subscribeToStore<InventoryItem>("corrotech_inventory", DEFAULT_INVENTORY, (cloudItems) => {
+    const unsubItems = subscribeToStore<InventoryItem>("corrotech_inventory", DEFAULT_INVENTORY, (cloudItems, fromCloud) => {
+      if (fromCloud) {
+        const paintStoreItems = cloudItems.filter((i) => i.store === "Paint");
+        const warehouseItems = cloudItems.filter((i) => i.store === "WarehousePaint");
+        const orderedItems = cloudItems.filter((i) => i.store === "OrderedPaint");
+
+        const itemsToAppend: InventoryItem[] = [];
+
+        if (warehouseItems.length > 0) {
+          localStorage.setItem("corrotech_wh_paint_seeded_v1", "1");
+          hasAutoSeededWarehouseRef.current = true;
+        } else if (
+          !hasAutoSeededWarehouseRef.current &&
+          paintStoreItems.length > 0 &&
+          !localStorage.getItem("corrotech_wh_paint_seeded_v1")
+        ) {
+          hasAutoSeededWarehouseRef.current = true;
+          localStorage.setItem("corrotech_wh_paint_seeded_v1", "1");
+          paintStoreItems.forEach((p, idx) => {
+            itemsToAppend.push({
+              ...p,
+              id: p.id.startsWith("wh-") ? `${p.id}-${idx}` : `wh-${p.id}`,
+              store: "WarehousePaint",
+              quantity: 0,
+              location: ""
+            });
+          });
+        }
+
+        if (orderedItems.length > 0) {
+          localStorage.setItem("corrotech_ordered_paint_seeded_v1", "1");
+          hasAutoSeededOrderedRef.current = true;
+        } else if (
+          !hasAutoSeededOrderedRef.current &&
+          paintStoreItems.length > 0 &&
+          !localStorage.getItem("corrotech_ordered_paint_seeded_v1")
+        ) {
+          hasAutoSeededOrderedRef.current = true;
+          localStorage.setItem("corrotech_ordered_paint_seeded_v1", "1");
+          paintStoreItems.forEach((p, idx) => {
+            itemsToAppend.push({
+              ...p,
+              id: p.id.startsWith("ord-") ? `${p.id}-${idx}` : `ord-${p.id}`,
+              store: "OrderedPaint",
+              quantity: 0,
+              location: ""
+            });
+          });
+        }
+
+        if (itemsToAppend.length > 0) {
+          const merged = [...cloudItems, ...itemsToAppend];
+          setItems(merged);
+          saveToStore("corrotech_inventory", merged);
+          return;
+        }
+      }
       setItems(cloudItems);
     });
 
@@ -372,9 +445,26 @@ export default function InventoryPage() {
 
   // Open Issue Paint modal helper
   const openIssueModal = (preselectedItem?: InventoryItem) => {
-    const paintItems = items.filter(i => i.store === "Paint" && i.quantity > 0);
+    const targetStore: "Paint" | "WarehousePaint" | "OrderedPaint" = preselectedItem
+      ? preselectedItem.store === "WarehousePaint"
+        ? "WarehousePaint"
+        : preselectedItem.store === "OrderedPaint"
+        ? "OrderedPaint"
+        : "Paint"
+      : activeStore === "WarehousePaint"
+      ? "WarehousePaint"
+      : activeStore === "OrderedPaint"
+      ? "OrderedPaint"
+      : "Paint";
+    const paintItems = items.filter((i) => i.store === targetStore && i.quantity > 0);
     if (paintItems.length === 0) {
-      alert("No paint products with active stock available in store.");
+      alert(
+        targetStore === "WarehousePaint"
+          ? "No paint products with active stock available in Warehouse Paint Stock."
+          : targetStore === "OrderedPaint"
+          ? "No paint products with active stock available in Ordered Paint Stock."
+          : "No paint products with active stock available in Paint Store."
+      );
       return;
     }
 
@@ -426,6 +516,12 @@ export default function InventoryPage() {
       itemId: selectedItem.id,
       itemName: selectedItem.name,
       sku: selectedItem.sku,
+      store:
+        selectedItem.store === "WarehousePaint"
+          ? "WarehousePaint"
+          : selectedItem.store === "OrderedPaint"
+          ? "OrderedPaint"
+          : "Paint",
       quantity: issueQuantity,
       unit: selectedItem.unit,
       jobId: issueJobId || "general",
@@ -695,10 +791,10 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
   const openAddModal = () => {
     setEditingItem(null);
     setItemName("");
-    setCategory(activeStore === "Paint" ? "Coatings" : "NDT Instruments");
+    setCategory(isPaintStore ? "Coatings" : "NDT Instruments");
     setSku("");
     setQuantity(0);
-    setUnit(activeStore === "Paint" ? "litre" : "pcs");
+    setUnit(isPaintStore ? "litre" : "pcs");
     setMinStock(0);
     setLocation("");
     setSupplier("");
@@ -729,16 +825,17 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
     e.preventDefault();
     if (!itemName.trim()) return;
 
+    const targetStore = editingItem ? editingItem.store : activeStore;
     const savedItem: InventoryItem = {
       id: editingItem ? editingItem.id : "inv-" + Date.now(),
       name: itemName,
-      store: activeStore,
+      store: targetStore,
       category,
       sku,
       quantity,
       unit,
       minStock,
-      location,
+      location: targetStore === "WarehousePaint" || targetStore === "OrderedPaint" ? "" : location,
       supplier,
       notes
     };
@@ -752,6 +849,41 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
 
     saveItems(updated);
     setIsModalOpen(false);
+  };
+
+  // Find Paint Store products not yet in the active secondary paint store (WarehousePaint or OrderedPaint)
+  const missingSecondaryPaintItems = useMemo(() => {
+    if (activeStore !== "WarehousePaint" && activeStore !== "OrderedPaint") return [];
+    const existingKeys = new Set(
+      items
+        .filter((i) => i.store === activeStore)
+        .map((i) => `${i.name.trim().toLowerCase()}::${(i.sku || "").trim().toLowerCase()}`)
+    );
+    return items.filter(
+      (i) =>
+        i.store === "Paint" &&
+        !existingKeys.has(`${i.name.trim().toLowerCase()}::${(i.sku || "").trim().toLowerCase()}`)
+    );
+  }, [items, activeStore]);
+
+  const handleSyncFromPaintStore = () => {
+    if (
+      (activeStore !== "WarehousePaint" && activeStore !== "OrderedPaint") ||
+      missingSecondaryPaintItems.length === 0
+    ) {
+      return;
+    }
+    const prefix = activeStore === "WarehousePaint" ? "wh" : "ord";
+    const cloned = missingSecondaryPaintItems.map((p, idx) => ({
+      ...p,
+      id: items.some((existing) => existing.id === `${prefix}-${p.id}`)
+        ? `${prefix}-${p.id}-${Date.now()}-${idx}`
+        : `${prefix}-${p.id}`,
+      store: activeStore,
+      quantity: 0,
+      location: ""
+    }));
+    saveItems([...items, ...cloned]);
   };
 
   const handleDeleteItem = (id: string) => {
@@ -780,23 +912,34 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
     return { total, inStock, lowStock, outOfStock };
   }, [activeStoreItems]);
 
+  // Issued Paint records scoped to the active paint store (Paint Store vs. Warehouse Paint Stock vs. Ordered Paint Stock)
+  const activeStoreIssuedRecords = useMemo(() => {
+    if (activeStore === "WarehousePaint") {
+      return issuedRecords.filter((r) => r.store === "WarehousePaint");
+    }
+    if (activeStore === "OrderedPaint") {
+      return issuedRecords.filter((r) => r.store === "OrderedPaint");
+    }
+    return issuedRecords.filter((r) => !r.store || r.store === "Paint");
+  }, [issuedRecords, activeStore]);
+
   // Issued Paint computed stats
   const issuedStats = useMemo(() => {
-    const totalBatches = issuedRecords.length;
-    const totalLitres = issuedRecords
+    const totalBatches = activeStoreIssuedRecords.length;
+    const totalLitres = activeStoreIssuedRecords
       .filter((r) => r.unit === "litre")
       .reduce((sum, r) => sum + r.quantity, 0);
-    const totalCans = issuedRecords
+    const totalCans = activeStoreIssuedRecords
       .filter((r) => r.unit === "can")
       .reduce((sum, r) => sum + r.quantity, 0);
-    const uniqueJobs = new Set(issuedRecords.map((r) => r.jobId)).size;
+    const uniqueJobs = new Set(activeStoreIssuedRecords.map((r) => r.jobId)).size;
 
     return { totalBatches, totalLitres, totalCans, uniqueJobs };
-  }, [issuedRecords]);
+  }, [activeStoreIssuedRecords]);
 
   // Filtered Issued Records
   const processedIssuedRecords = useMemo(() => {
-    let result = [...issuedRecords];
+    let result = [...activeStoreIssuedRecords];
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
@@ -814,10 +957,12 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
     result.sort((a, b) => new Date(b.issueDate).getTime() - new Date(a.issueDate).getTime());
 
     return result;
-  }, [issuedRecords, searchQuery]);
+  }, [activeStoreIssuedRecords, searchQuery]);
 
-  // Overall counts for total across BOTH stores (for title badge and tab badges)
+  // Overall counts across all stores (for title badge and tab badges)
   const totalPaintCount = useMemo(() => items.filter((i) => i.store === "Paint").length, [items]);
+  const totalWarehousePaintCount = useMemo(() => items.filter((i) => i.store === "WarehousePaint").length, [items]);
+  const totalOrderedPaintCount = useMemo(() => items.filter((i) => i.store === "OrderedPaint").length, [items]);
   const totalEquipmentCount = useMemo(() => items.filter((i) => i.store === "Equipment").length, [items]);
   const grandTotalCount = items.length;
 
@@ -881,19 +1026,39 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
             {grandTotalCount} total
           </span>
         </div>
-        <div className="flex items-center gap-2.5">
-          {activeStore === "Paint" && (
-            <button
-              onClick={() => openIssueModal()}
-              className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 font-semibold rounded-lg px-4 py-2.5 flex items-center justify-center gap-2 transition-all cursor-pointer text-sm"
-            >
-              <ClipboardCheck size={16} />
-              Issue Paint
-            </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {(activeStore === "WarehousePaint" || activeStore === "OrderedPaint") &&
+            missingSecondaryPaintItems.length > 0 && (
+              <button
+                onClick={handleSyncFromPaintStore}
+                className="bg-[#1b1917] hover:bg-[#262320] text-emerald-300 border border-emerald-500/30 font-semibold rounded-lg px-4 py-2.5 flex items-center justify-center gap-2 transition-all cursor-pointer text-sm whitespace-nowrap shrink-0"
+                title="Copy missing paint products from Paint Store with 0 quantity"
+              >
+                <RefreshCw size={15} />
+                Sync from Paint Store ({missingSecondaryPaintItems.length})
+              </button>
+            )}
+          {isPaintStore && (
+            <>
+              <button
+                onClick={() => setIsPaintReportOpen(true)}
+                className="bg-[#1b1917] hover:bg-[#262320] text-amber-300 border border-amber-500/30 font-semibold rounded-lg px-4 py-2.5 flex items-center justify-center gap-2 transition-all cursor-pointer text-sm whitespace-nowrap shrink-0"
+              >
+                <FileText size={16} />
+                Paint Data Report
+              </button>
+              <button
+                onClick={() => openIssueModal()}
+                className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 font-semibold rounded-lg px-4 py-2.5 flex items-center justify-center gap-2 transition-all cursor-pointer text-sm whitespace-nowrap shrink-0"
+              >
+                <ClipboardCheck size={16} />
+                Issue Paint
+              </button>
+            </>
           )}
           <button
             onClick={openAddModal}
-            className="bg-[#f59e0b] hover:bg-[#d97706] text-black font-semibold rounded-lg px-4 py-2.5 flex items-center justify-center gap-2 transition-all shadow-md shadow-amber-500/10 cursor-pointer text-sm"
+            className="bg-[#f59e0b] hover:bg-[#d97706] text-black font-semibold rounded-lg px-4 py-2.5 flex items-center justify-center gap-2 transition-all shadow-md shadow-amber-500/10 cursor-pointer text-sm whitespace-nowrap shrink-0"
           >
             <Plus size={16} className="stroke-[3]" />
             Add Item
@@ -902,13 +1067,13 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
       </div>
 
       {/* 2. Horizontal Store Selection Tabs */}
-      <div className="border-b border-gray-800/80 flex gap-6">
+      <div className="border-b border-gray-800/80 flex flex-wrap gap-6">
         <button
           onClick={() => {
             setActiveStore("Paint");
             setStockFilter("All");
           }}
-          className={`pb-3 flex items-center gap-2 font-bold text-sm tracking-wide transition-all relative ${
+          className={`pb-3 flex items-center gap-2 font-bold text-sm tracking-wide transition-all relative whitespace-nowrap ${
             activeStore === "Paint" ? "text-amber-400" : "text-gray-400 hover:text-white"
           }`}
         >
@@ -926,10 +1091,52 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
 
         <button
           onClick={() => {
+            setActiveStore("WarehousePaint");
+            setStockFilter("All");
+          }}
+          className={`pb-3 flex items-center gap-2 font-bold text-sm tracking-wide transition-all relative whitespace-nowrap ${
+            activeStore === "WarehousePaint" ? "text-amber-400" : "text-gray-400 hover:text-white"
+          }`}
+        >
+          <Warehouse size={16} />
+          <span>Warehouse Paint Stock</span>
+          <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+            activeStore === "WarehousePaint" ? "bg-amber-400/20 text-amber-400" : "bg-gray-800 text-gray-500"
+          }`}>
+            {totalWarehousePaintCount}
+          </span>
+          {activeStore === "WarehousePaint" && (
+            <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-amber-500" />
+          )}
+        </button>
+
+        <button
+          onClick={() => {
+            setActiveStore("OrderedPaint");
+            setStockFilter("All");
+          }}
+          className={`pb-3 flex items-center gap-2 font-bold text-sm tracking-wide transition-all relative whitespace-nowrap ${
+            activeStore === "OrderedPaint" ? "text-amber-400" : "text-gray-400 hover:text-white"
+          }`}
+        >
+          <ShoppingCart size={16} />
+          <span>Ordered Paint Stock</span>
+          <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+            activeStore === "OrderedPaint" ? "bg-amber-400/20 text-amber-400" : "bg-gray-800 text-gray-500"
+          }`}>
+            {totalOrderedPaintCount}
+          </span>
+          {activeStore === "OrderedPaint" && (
+            <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-amber-500" />
+          )}
+        </button>
+
+        <button
+          onClick={() => {
             setActiveStore("Equipment");
             setStockFilter("All");
           }}
-          className={`pb-3 flex items-center gap-2 font-bold text-sm tracking-wide transition-all relative ${
+          className={`pb-3 flex items-center gap-2 font-bold text-sm tracking-wide transition-all relative whitespace-nowrap ${
             activeStore === "Equipment" ? "text-amber-400" : "text-gray-400 hover:text-white"
           }`}
         >
@@ -946,8 +1153,8 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
         </button>
       </div>
 
-      {/* 2b. Sub-tabs for Paint Store: Available Coatings vs. Issued Paint Log */}
-      {activeStore === "Paint" && (
+      {/* 2b. Sub-tabs for Paint Stores: Available Coatings vs. Issued Paint Log */}
+      {isPaintStore && (
         <div className="flex gap-4 border-b border-gray-900/60 pb-1 -mt-2">
           <button
             onClick={() => setPaintSubTab("available")}
@@ -959,7 +1166,13 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
           >
             <span className="flex items-center gap-1.5">
               <Package size={13} />
-              Available Stock ({totalPaintCount})
+              Available Stock (
+              {activeStore === "WarehousePaint"
+                ? totalWarehousePaintCount
+                : activeStore === "OrderedPaint"
+                ? totalOrderedPaintCount
+                : totalPaintCount}
+              )
             </span>
           </button>
           <button
@@ -972,14 +1185,14 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
           >
             <span className="flex items-center gap-1.5">
               <History size={13} />
-              Issued Paint Log ({issuedRecords.length})
+              Issued Paint Log ({activeStoreIssuedRecords.length})
             </span>
           </button>
         </div>
       )}
 
       {/* 3. Stats cards under selection (Filtered to currently active store / sub-tab) */}
-      {activeStore === "Paint" && paintSubTab === "issued" ? (
+      {isPaintStore && paintSubTab === "issued" ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* Total Issued */}
           <div className="border border-amber-900/30 bg-amber-950/10 rounded-xl p-4 flex flex-col justify-between min-h-[90px] shadow-sm">
@@ -1060,7 +1273,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
       {/* 4. Active Filters Tab Badge pill */}
       <div>
         <span className="bg-[#f59e0b] text-black font-extrabold text-[11px] px-3 py-1.5 rounded-full uppercase tracking-wider">
-          {activeStore === "Paint" && paintSubTab === "issued" ? (
+          {isPaintStore && paintSubTab === "issued" ? (
             `Issued Records (${processedIssuedRecords.length})`
           ) : (
             `${stockFilter === "All" ? "All" : stockFilter === "Low" ? "Low Stock" : "Out of Stock"} (${processedItems.length})`
@@ -1075,7 +1288,11 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
           <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-500" />
           <input
             type="text"
-            placeholder="Search by name, SKU, location..."
+            placeholder={
+              hideLocationColumn
+                ? "Search by name, SKU, supplier..."
+                : "Search by name, SKU, location..."
+            }
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full bg-[#171513] border border-gray-800 rounded-xl pl-10 pr-4 py-3 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-amber-500/50"
@@ -1083,7 +1300,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
         </div>
 
         {/* Filter Pills and Sorters Row */}
-        {!(activeStore === "Paint" && paintSubTab === "issued") && (
+        {!(isPaintStore && paintSubTab === "issued") && (
           <div className="flex flex-wrap items-center gap-3 w-full xl:w-auto">
             {/* Quick Filters */}
             <div className="flex items-center gap-1 bg-[#171513] border border-gray-800 p-1.5 rounded-xl">
@@ -1163,7 +1380,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
 
       {/* 6. Main Body Content (List of items or empty state) */}
       <div className="flex-1 bg-gray-950/40 border border-white/5 rounded-2xl p-6 min-h-[300px] flex flex-col justify-between">
-        {activeStore === "Paint" && paintSubTab === "issued" ? (
+        {isPaintStore && paintSubTab === "issued" ? (
           processedIssuedRecords.length === 0 ? (
             /* Empty State for Issued Paint Log */
             <div className="flex-1 flex flex-col items-center justify-center text-center py-12 space-y-4">
@@ -1295,7 +1512,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                   <th className="py-3 px-4">Category</th>
                   <th className="py-3 px-4 text-right">Quantity</th>
                   <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4">Location</th>
+                  {!hideLocationColumn && <th className="py-3 px-4">Location</th>}
                   <th className="py-3 px-4">Supplier</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
@@ -1344,15 +1561,17 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                           {statusText}
                         </span>
                       </td>
-                      <td className="py-4 px-4 text-gray-400 text-xs">
-                        {item.location || "Unspecified"}
-                      </td>
+                      {!hideLocationColumn && (
+                        <td className="py-4 px-4 text-gray-400 text-xs">
+                          {item.location || "Unspecified"}
+                        </td>
+                      )}
                       <td className="py-4 px-4 text-gray-400 text-xs">
                         {item.supplier || "N/A"}
                       </td>
                       <td className="py-4 px-4 text-right">
                         <div className="flex items-center justify-end gap-2 opacity-80 group-hover:opacity-100 transition-all">
-                          {item.store === "Paint" && item.quantity > 0 && (
+                          {(item.store === "Paint" || item.store === "WarehousePaint" || item.store === "OrderedPaint") && item.quantity > 0 && (
                             <button
                               onClick={() => openIssueModal(item)}
                               className="p-1.5 hover:bg-white/5 hover:text-amber-400 rounded-lg text-gray-500 transition-all cursor-pointer"
@@ -1404,7 +1623,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                   {editingItem ? "Edit Item" : "Add Item"}
                 </h3>
                 <span className="text-xs text-amber-500 font-semibold uppercase tracking-wider">
-                  {activeStore} Store
+                  {activeStoreLabel}
                 </span>
               </div>
               <button
@@ -1442,7 +1661,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                     onChange={(e) => setCategory(e.target.value)}
                     className="w-full bg-[#121110] border border-gray-800 rounded-lg p-3 text-sm text-white focus:outline-none focus:border-amber-500/50"
                   >
-                    {(activeStore === "Paint" ? paintCategories : equipmentCategories).map((cat) => (
+                    {(isPaintStore ? paintCategories : equipmentCategories).map((cat) => (
                       <option key={cat} value={cat}>
                         {cat}
                       </option>
@@ -1506,7 +1725,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                     onChange={(e) => setUnit(e.target.value)}
                     className="w-full bg-[#121110] border border-gray-800 rounded-lg p-3 text-sm text-white focus:outline-none focus:border-amber-500/50"
                   >
-                    {activeStore === "Paint" ? (
+                    {isPaintStore ? (
                       <>
                         <option value="litre">litre</option>
                         <option value="can">can</option>
@@ -1541,20 +1760,26 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                 </div>
               </div>
 
-              {/* STORAGE LOCATION & SUPPLIER Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1">
-                  <label className="text-[10px] text-gray-400 uppercase font-black tracking-wider">
-                    Storage Location
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Paint Store Shelf B"
-                    value={location}
-                    onChange={(e) => setLocation(e.target.value)}
-                    className="w-full bg-[#121110] border border-gray-800 rounded-lg p-3 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-amber-500/50"
-                  />
-                </div>
+              {/* STORAGE LOCATION & SUPPLIER Row (Rack/Location omitted for Warehouse & Ordered Paint Stock) */}
+              <div className={`grid grid-cols-1 ${hideLocationColumn ? "" : "sm:grid-cols-2"} gap-4`}>
+                {!hideLocationColumn && (
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-gray-400 uppercase font-black tracking-wider">
+                      Storage Location
+                    </label>
+                    <input
+                      type="text"
+                      placeholder={
+                        isPaintStore
+                          ? "e.g. Paint Store Shelf B"
+                          : "e.g. Instrument Cabinet A"
+                      }
+                      value={location}
+                      onChange={(e) => setLocation(e.target.value)}
+                      className="w-full bg-[#121110] border border-gray-800 rounded-lg p-3 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-amber-500/50"
+                    />
+                  </div>
+                )}
 
                 <div className="space-y-1">
                   <label className="text-[10px] text-gray-400 uppercase font-black tracking-wider">
@@ -1646,7 +1871,15 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                   required
                 >
                   {items
-                    .filter((i) => i.store === "Paint" && i.quantity > 0)
+                    .filter(
+                      (i) =>
+                        i.store ===
+                          (activeStore === "WarehousePaint"
+                            ? "WarehousePaint"
+                            : activeStore === "OrderedPaint"
+                            ? "OrderedPaint"
+                            : "Paint") && i.quantity > 0
+                    )
                     .map((paint) => (
                       <option key={paint.id} value={paint.id}>
                         {paint.name} ({paint.sku || "No SKU"}) — Stock: {paint.quantity} {paint.unit}(s)
@@ -1656,7 +1889,10 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
                 {selectedIssueItem && (
                   <div className="text-[10px] text-gray-500 font-mono flex justify-between items-center px-1 pt-0.5">
                     <span>Available Stock: {selectedIssueItem.quantity} {selectedIssueItem.unit}(s)</span>
-                    <span>Location: {selectedIssueItem.location || "Unspecified"}</span>
+                    {selectedIssueItem.store !== "WarehousePaint" &&
+                      selectedIssueItem.store !== "OrderedPaint" && (
+                        <span>Location: {selectedIssueItem.location || "Unspecified"}</span>
+                      )}
                   </div>
                 )}
               </div>
@@ -1841,7 +2077,7 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
             <div className="relative w-full max-w-sm bg-[#11100f] border border-gray-800 rounded-2xl p-6 shadow-2xl z-10 flex flex-col gap-4 text-gray-300">
               <h3 className="text-lg font-black text-white tracking-tight uppercase">Return Paint to Stock?</h3>
               <p className="text-xs text-gray-400 leading-relaxed">
-                Are you sure you want to return <strong className="text-amber-400">{record.quantity} {record.unit}(s)</strong> of <strong className="text-white">{record.itemName}</strong> back to the Paint Store inventory?
+                Are you sure you want to return <strong className="text-amber-400">{record.quantity} {record.unit}(s)</strong> of <strong className="text-white">{record.itemName}</strong> back to the {record.store === "WarehousePaint" ? "Warehouse Paint Stock" : record.store === "OrderedPaint" ? "Ordered Paint Stock" : "Paint Store"} inventory?
               </p>
               <div className="flex justify-end gap-3 pt-2">
                 <button
@@ -2177,6 +2413,28 @@ Generated by CorroTech LogiX on ${new Date().toLocaleDateString()} at ${new Date
           </div>
         </div>
       )}
+
+      <PaintDataReportModal
+        isOpen={isPaintReportOpen}
+        onClose={() => setIsPaintReportOpen(false)}
+        paintItems={items.filter(
+          (i) =>
+            i.store ===
+            (activeStore === "WarehousePaint"
+              ? "WarehousePaint"
+              : activeStore === "OrderedPaint"
+              ? "OrderedPaint"
+              : "Paint")
+        )}
+        categories={paintCategories}
+        storeType={
+          activeStore === "WarehousePaint"
+            ? "WarehousePaint"
+            : activeStore === "OrderedPaint"
+            ? "OrderedPaint"
+            : "Paint"
+        }
+      />
     </div>
   );
 }
